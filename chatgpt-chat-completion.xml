@@ -97,8 +97,8 @@
         </config>
         <config name="conf_Images1" required="false" form-type="SELECT"
                 select-data-type="FILE">
-            <label>I1: Images to attach to user message</label>
-            <label locale="ja">I1: ユーザメッセージに添付する画像</label>
+            <label>I1: Images / other files to attach to user message</label>
+            <label locale="ja">I1: ユーザメッセージに添付する画像／その他ファイル</label>
         </config>
         <config name="conf_Images1Detail" required="false" form-type="SELECT_ITEM">
             <label>I1-D: Fidelity of image understanding (auto if not selected)</label>
@@ -123,10 +123,6 @@
 
     <script><![CDATA[
 
-const MAX_TOKENS_DEFAULT = 2048;
-const MAX_IMAGE_SIZE = 20971520; // ChatGPT の制限。1 ファイルにつき 20 MB まで
-const AVAILABLE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-
 const main = () => {
     ////// == 工程コンフィグ・ワークフローデータの参照 / Config & Data Retrieving ==
     const auth = configs.getObject('conf_Auth');   /// REQUIRED
@@ -141,15 +137,10 @@ const main = () => {
     const requestUser = `m${processInstance.getProcessModelInfoId().toString()}`;
 
     const gptRole = configs.get('conf_GPT_Role');    // NotRequired
-    const message1 = configs.get('conf_Message1');    /// REQUIRED
-    if (message1 === '') {
-        throw new Error('User Message is empty.');
-    }
-    const imageUrls1 = retrieveImageUrls('conf_Images1');
-    const imageDetail1 = retrieveSelectItem('conf_Images1Detail');
+    const userMessageContent = retrieveUserMessage(); // 添付ファイルの取得も含む
 
     ////// == 演算 / Calculating ==
-    const answer1 = createChat(auth, model, maxTokens, reasoningEffort, verbosity, temperature, requestUser, gptRole, message1, imageUrls1, imageDetail1);
+    const answer1 = createChat(auth, model, maxTokens, reasoningEffort, verbosity, temperature, requestUser, gptRole, userMessageContent);
     if (answer1 === false) { // 回答を生成中。proceed() で結果を取得する
         return false;
     }
@@ -190,6 +181,8 @@ const retrieveSelectItem = (configName) => {
     return value;
 };
 
+const MAX_TOKENS_DEFAULT = 2048;
+
 /**
  * config から、max_completion_tokens として設定する最大トークン数を読み出す
  * max_tokens は Deprecated
@@ -226,31 +219,102 @@ const retrieveTemperature = () => {
 };
 
 /**
- * config から添付画像を読み出し、image_url パラメータに設定する文字列の配列として返す
- * @param configName
- * @returns {Array<String>} imageUrls
+ * config からユーザメッセージ（添付ファイルを含む）を読み出す
+ * ユーザメッセージが空の場合、添付ファイルが不正な場合はエラー
+ * @returns {Array<Object>} content にセットするオブジェクトの配列
  */
-const retrieveImageUrls = (configName) => {
-    const imagesDef = configs.getObject(configName);
-    if (imagesDef === null) {
-        return [];
+const retrieveUserMessage = () => {
+    const message = configs.get('conf_Message1');    /// REQUIRED
+    if (message === '') {
+        throw new Error('User Message is empty.');
     }
-    const images = engine.findData(imagesDef);
-    if (images === null) {
-        return [];
+    const imageDetail = retrieveSelectItem('conf_Images1Detail');
+
+    const {imageFiles, docFiles} = retrieveFiles(); // Content-Type による振り分け
+    validateFiles(imageFiles, 'image', MAX_IMAGE_SIZE);
+    validateFiles(docFiles, 'file', MAX_FILE_SIZE);
+
+    const inlineImages = imageFiles.map(file => ({
+        type: 'input_image',
+        image_url: fileToDataUrl(file),
+        detail: imageDetail
+    }));
+
+    const inlineFiles = docFiles.map(file => ({
+        type: 'input_file',
+        filename: file.getName(),
+        file_data: fileToDataUrl(file)
+    }));
+
+    return [
+        {
+            type: 'input_text',
+            text: message
+        },
+        ...inlineImages,
+        ...inlineFiles
+    ];
+};
+
+const MAX_IMAGE_SIZE = 20971520; // 1 ファイルにつき 20 MB まで。ChatGPT の元の制限。今は緩和されているが、メモリの都合もあり制限を維持。
+const MAX_FILE_SIZE = 20971520; // 画像以外のファイル。暫定で画像と同じ 20 MB まで。メモリの都合もあり制限を設ける。
+const AVAILABLE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+
+/**
+ * config から添付ファイルを読み出し、画像と、画像以外のファイルに振り分ける
+ * AVAILABLE_IMAGE_TYPES に含まれる Content-Type は画像、それ以外は画像以外のファイル（input_file）とみなす
+ * @returns {{imageFiles: Array<Qfile>, docFiles: Array<Qfile>}} ファイルオブジェクトの配列
+ */
+const retrieveFiles = () => {
+    const imageFiles = [];
+    const docFiles = [];
+
+    const filesDef = configs.getObject('conf_Images1');
+    if (filesDef === null) {
+        return {imageFiles, docFiles};
     }
-    const imageUrls = [];
-    images.forEach(image => {
-        if (image.getLength() > MAX_IMAGE_SIZE) {
-            throw new Error(`Attached image "${image.getName()}" is too large. Each file must be less than ${MAX_IMAGE_SIZE} bytes.`);
+    const files = engine.findData(filesDef);
+    if (files === null) {
+        return {imageFiles, docFiles};
+    }
+
+    files.forEach(file => {
+        const contentType = file.getContentType().split(';')[0];
+        if (AVAILABLE_IMAGE_TYPES.includes(contentType)) {
+            imageFiles.push(file);
+        } else {
+            // 画像以外は input_file とみなす
+            // https://developers.openai.com/api/docs/guides/file-inputs
+            docFiles.push(file);
         }
-        const contentType = image.getContentType();
-        if (!AVAILABLE_IMAGE_TYPES.includes(contentType)) {
-            throw new Error(`Content-Type of "${image.getName()}" is not supported. Supported types are: ${AVAILABLE_IMAGE_TYPES.join(', ')}.`);
-        }
-        imageUrls.push(`data:${contentType};base64,${base64.encodeToString(fileRepository.readFile(image))}`);
     });
-    return imageUrls;
+
+    return {imageFiles, docFiles};
+};
+
+/**
+ * 振り分けられたファイルの配列をチェックする
+ * ファイルサイズが大きすぎる場合はエラー
+ * @param {Array<Qfile>} files
+ * @param {String} errorLabel
+ * @param {Number} maxSize
+ */
+const validateFiles = (files, errorLabel, maxSize) => {
+    files.forEach(file => {
+        if (file.getLength() > maxSize) {
+            throw new Error(`Attached ${errorLabel} "${file.getName()}" is too large. Each file must be less than ${maxSize} bytes.`);
+        }
+    });
+};
+
+/**
+ * ファイルを data URL に変換する
+ * @param {Qfile} file
+ * @returns {String} data:{Content-Type};base64,{Base64 エンコードしたファイルデータ}
+ */
+const fileToDataUrl = (file) => {
+    const contentType = file.getContentType().split(';')[0];
+    return `data:${contentType};base64,${base64.encodeToString(fileRepository.readFile(file))}`;
 };
 
 /**
@@ -263,12 +327,10 @@ const retrieveImageUrls = (configName) => {
  * @param temperature
  * @param requestUser
  * @param gptRole
- * @param message1
- * @param imageUrls1
- * @param imageDetail1
+ * @param {Array<Object>} userMessageContent ユーザメッセージの content（テキスト、画像、ファイル）
  * @returns {String|false} answer1 生成中の場合は false
  */
-const createChat = (auth, model, maxTokens, reasoningEffort, verbosity, temperature, requestUser, gptRole, message1, imageUrls1, imageDetail1) => {
+const createChat = (auth, model, maxTokens, reasoningEffort, verbosity, temperature, requestUser, gptRole, userMessageContent) => {
     //// OpenAI API > Documentation > API REFERENCE > RESPONSES
     //// https://platform.openai.com/docs/api-reference/responses
 
@@ -300,22 +362,9 @@ const createChat = (auth, model, maxTokens, reasoningEffort, verbosity, temperat
             }]
         });
     }
-    const message1Content = [];
-    message1Content.push({
-        type: 'input_text',
-        text: message1
-    });
-    imageUrls1.forEach(imageUrl => {
-        const imageObj = {
-            type: 'input_image',
-            image_url: imageUrl,
-            detail: imageDetail1
-        };
-        message1Content.push(imageObj);
-    });
     requestJson.input.push({
         role: 'user',
-        content: message1Content
+        content: userMessageContent
     });
 
     const response = httpClient.begin().authSetting(auth)
@@ -606,20 +655,19 @@ test('Image file is too large', () => {
 });
 
 /**
- * 添付画像の Content-Type がサポート外
+ * 添付ファイル（画像以外）のサイズが大きすぎる
  */
-test('Content-Type of image file is not supported', () => {
+test('Attached file is too large', () => {
     prepareConfigs('key', 'gpt-6-luna', '150', '', '', '', '', 'こんにちは');
 
-    // 添付画像を指定
-    const image1 = createQfile('画像1.png', 'image/png', 100);
-    const image2 = createQfile('画像2.jpg', 'image/jpeg', 100);
-    const image3 = createQfile('画像3.bmp', 'image/bmp', 100); // サポート外
-    const imagesDef = engine.createDataDefinition('添付画像', 2, 'q_images', 'FILE');
-    engine.setData(imagesDef, [image1, image2, image3]);
-    configs.putObject('conf_Images1', imagesDef);
+    // 添付ファイルを指定
+    const file1 = createQfile('文書1.pdf', 'application/pdf', 100);
+    const file2 = createQfile('文書2.pdf', 'application/pdf', MAX_FILE_SIZE + 1);
+    const filesDef = engine.createDataDefinition('添付ファイル', 2, 'q_files', 'FILE');
+    engine.setData(filesDef, [file1, file2]);
+    configs.putObject('conf_Images1', filesDef);
 
-    assertError(`Content-Type of "画像3.bmp" is not supported. Supported types are: ${AVAILABLE_IMAGE_TYPES.join(', ')}.`);
+    assertError(`Attached file "文書2.pdf" is too large. Each file must be less than ${MAX_FILE_SIZE} bytes.`);
 });
 
 /**
@@ -640,6 +688,7 @@ test('Content-Type of image file is not supported', () => {
  * @param {String} message
  * @param {Array<String>} imageContentTypes
  * @param {String} imageDetail
+ * @param {Array<{fileName: String, contentType: String}>} fileInfos 画像以外の添付ファイル（input_file）
  */
 const assertRequest = ({
                            url,
@@ -647,7 +696,7 @@ const assertRequest = ({
                            contentType,
                            headers,
                            body
-                       }, authKey, model, maxTokens, reasoningEffort, verbosity, temperature, gptRole, message, imageContentTypes, imageDetail = undefined) => {
+                       }, authKey, model, maxTokens, reasoningEffort, verbosity, temperature, gptRole, message, imageContentTypes, imageDetail = undefined, fileInfos = []) => {
     expect(url).toEqual('https://api.openai.com/v1/responses');
     expect(method).toEqual('POST');
     expect(contentType).toEqual('application/json');
@@ -691,26 +740,46 @@ const assertRequest = ({
         type: 'input_text',
         text: message
     });
+    // content の並びは、text、画像、画像以外のファイル の順
+    expect(userMessage.content.length).toEqual(1 + imageContentTypes.length + fileInfos.length);
     imageContentTypes.forEach((contentType, index) => {
         assertAttachment(userMessage, index, contentType, imageDetail);
+    });
+    fileInfos.forEach(({fileName, contentType}, index) => {
+        assertFileAttachment(userMessage, imageContentTypes.length + index, fileName, contentType);
     });
 };
 
 /**
- * API リクエストの body 内のユーザメッセージオブジェクトに添付ファイルが含まれることをテスト
+ * API リクエストの body 内のユーザメッセージオブジェクトに添付画像が含まれることをテスト
  * @param userMessage
- * @param index
- * @param fileName
+ * @param index 画像の何番目か（0 始まり）
  * @param contentType
  * @param imageDetail
  */
 const assertAttachment = (userMessage, index, contentType, imageDetail) => {
     const imageObj = userMessage.content[index + 1]; // 0 番目は text なので、1 加算
     expect(imageObj.type).toEqual('input_image');
-    const url = imageObj.image_url.url;
-    expect(url.split(',')[0]).toEqual(`data:${contentType};base64`);
+    expect(imageObj.image_url.split(',')[0]).toEqual(`data:${contentType};base64`);
     // ファイルのバイナリデータが base64 エンコードされた部分の確認は省略
-    expect(imageObj.image_url.detail).toEqual(imageDetail);
+    expect(imageObj.detail).toEqual(imageDetail);
+};
+
+/**
+ * API リクエストの body 内のユーザメッセージオブジェクトに、画像以外の添付ファイル（input_file）が含まれることをテスト
+ * @param userMessage
+ * @param index 画像を含めた、content 内の添付の何番目か（0 始まり）
+ * @param fileName
+ * @param contentType パラメータ（;filename=... など）を除いた Content-Type
+ */
+const assertFileAttachment = (userMessage, index, fileName, contentType) => {
+    const fileObj = userMessage.content[index + 1]; // 0 番目は text なので、1 加算
+    expect(fileObj.type).toEqual('input_file');
+    expect(fileObj.filename).toEqual(fileName);
+    const [prefix, base64Data] = fileObj.file_data.split(',');
+    expect(prefix).toEqual(`data:${contentType};base64`);
+    expect(base64Data.length > 0).toEqual(true);
+    expect(fileObj.detail).toEqual(undefined); // detail は画像のみ
 };
 
 /**
@@ -723,25 +792,26 @@ test('Fail to request', () => {
         assertRequest(request, 'key2', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, '', 'こんにちは', []);
         return httpClient.createHttpResponse(400, 'application/json', '{}');
     });
-    assertError('Failed to request. status: 400');
+    assertError('Failed to create a response. status: 400');
 });
 
 /**
- * API リクエストが 200 レスポンスを返すが、トークン切れで回答が空の場合
+ * API リクエストが 200 レスポンスを返すが、トークン切れで回答が完了していない場合
+ * Responses API では、status が incomplete、incomplete_details.reason が max_output_tokens になる
  */
-test('No response content generated', () => {
+test('Response is incomplete - max_output_tokens', () => {
     prepareConfigs('key2', 'gpt-6-luna', '100', '', '', '', '', 'こんにちは');
     const responseObj = {
         "id": "resp-123",
         "object": "response",
         "created": 1677652288,
+        "status": "incomplete",
+        "incomplete_details": {
+            "reason": "max_output_tokens"
+        },
         "output": [{
-            "role": "assistant",
-            "finish_reason": "length",
-            "content": [{
-                "type": "output_text",
-                "text": ""
-            }]
+            "type": "reasoning",
+            "summary": []
         }],
         "usage": {
             "input_tokens": 25,
@@ -757,7 +827,7 @@ test('No response content generated', () => {
         assertRequest(request, 'key2', 'gpt-6-luna', 100, undefined, undefined, 1, '', 'こんにちは', []);
         return httpClient.createHttpResponse(200, 'application/json', JSON.stringify(responseObj));
     });
-    assertError('No response content generated. Finish Reason: length');
+    assertError('The request has not been completed. status: incomplete, reason: max_output_tokens');
 });
 
 /**
@@ -792,6 +862,20 @@ const createResponse = (answerText) => {
     ;
     return JSON.stringify(responseObj);
 };
+
+/**
+ * API リクエストが 200 レスポンスを返し、status は completed だが、回答のテキストが空の場合
+ */
+test('No response content generated', () => {
+    prepareConfigs('key2', 'gpt-6-luna', '', '', '', '', '', 'こんにちは');
+    const responseObj = JSON.parse(createResponse(''));
+
+    httpClient.setRequestHandler((request) => {
+        assertRequest(request, 'key2', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, '', 'こんにちは', []);
+        return httpClient.createHttpResponse(200, 'application/json', JSON.stringify(responseObj));
+    });
+    assertError('No response content generated.');
+});
 
 /**
  * 成功
@@ -965,7 +1049,7 @@ test('Success to request - with attached images, detail original', () => {
 
     // 添付画像を指定
     const image1 = createQfile('画像1.png', 'image/png', 100);
-    const image2 = createQfile('画像2.jpg', 'image/jpeg', MAX_IMAGE_SIZE);
+    const image2 = createQfile('画像2.jpg', 'image/jpeg', 200);
     const imagesDef = engine.createDataDefinition('添付画像', 2, 'q_images', 'FILE');
     engine.setData(imagesDef, [image1, image2]);
     configs.putObject('conf_Images1', imagesDef);
@@ -979,6 +1063,42 @@ test('Success to request - with attached images, detail original', () => {
 
     // データ項目の値をチェック
     expect(engine.findData(answerDef)).toEqual("The first one is a blue circle and the second one is a red square.");
+});
+
+/**
+ * 成功 - 画像と、画像以外のファイル（input_file）を添付
+ * 画像以外のファイルは、Content-Type が image/bmp などの、画像でサポートされていないものも含む
+ * Content-Type にパラメータが付いていてもよい
+ * detail は画像のみに設定される
+ */
+test('Success to request - with attached images and files', () => {
+    const answerDef = prepareConfigs('key5', 'gpt-6-luna', '', '', '', '', '', 'Summarize the attachments.');
+    configs.put('conf_Images1Detail', 'low');
+
+    // 添付ファイルを指定。画像とそれ以外が混在
+    const doc1 = createQfile('レポート.pdf', 'application/pdf', 100);
+    const image1 = createQfile('画像1.png', 'image/png', 100);
+    const doc2 = createQfile('data.csv', 'text/csv;filename="data.csv"', 100);
+    const doc3 = createQfile('画像3.bmp', 'image/bmp', 100); // 画像としてはサポート外なので、画像以外のファイルとして扱う
+    const image2 = createQfile('画像2.jpg', 'image/jpeg', 200);
+    const filesDef = engine.createDataDefinition('添付ファイル', 2, 'q_files', 'FILE');
+    engine.setData(filesDef, [doc1, image1, doc2, doc3, image2]);
+    configs.putObject('conf_Images1', filesDef);
+
+    const imageContentTypes = ['image/png', 'image/jpeg'];
+    const fileInfos = [
+        {fileName: 'レポート.pdf', contentType: 'application/pdf'},
+        {fileName: 'data.csv', contentType: 'text/csv'},
+        {fileName: '画像3.bmp', contentType: 'image/bmp'}
+    ];
+    httpClient.setRequestHandler(request => {
+        assertRequest(request, 'key5', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, '', 'Summarize the attachments.', imageContentTypes, 'low', fileInfos);
+        return httpClient.createHttpResponse(200, 'application/json', createResponse("Summary."));
+    });
+    main();
+
+    // データ項目の値をチェック
+    expect(engine.findData(answerDef)).toEqual("Summary.");
 });
 
     ]]></test>
