@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <service-task-definition>
     <license>(C) Questetra, Inc. (MIT License)</license>
-    <last-modified>2026-10-27</last-modified>
+    <last-modified>2026-12-15</last-modified>
     <engine-type>3</engine-type>
     <addon-version>2</addon-version>
 
@@ -34,11 +34,11 @@
             <item value="gpt-6.1-terra">
                 <label>gpt-6.1-terra</label>
             </item>
-            <item value="gpt-6.1-sol">
-                <label>gpt-6.1-sol</label>
+            <item value="gpt-6.2-sol">
+                <label>gpt-6.2-sol</label>
             </item>
-            <item value="gpt-6-astra">
-                <label>gpt-6-astra</label>
+            <item value="gpt-6.3-astra">
+                <label>gpt-6.3-astra</label>
             </item>
         </config>
         <config name="conf_MaxTokens" required="false" form-type="TEXTFIELD">
@@ -85,10 +85,6 @@
             <label>C6: Temperature (0.0 - 2.0) (1.0 if blank)</label>
             <label locale="ja">C6: 温度（0.0 〜 2.0）（空白の場合、1.0）</label>
         </config>
-        <config name="conf_StopSequences" required="false" form-type="TEXTAREA" deprecated="true">
-            <label>C-deprecated: Stop Sequences (write one per line, up to four)</label>
-            <label locale="ja">C-deprecated: 停止シーケンス（1 行に 1 つ、最大 4 つ）</label>
-        </config>
         <config name="conf_GPT_Role" required="false" el-enabled="true"
                 form-type="TEXTAREA">
             <label>C7: Role for ChatGPT</label>
@@ -101,8 +97,8 @@
         </config>
         <config name="conf_Images1" required="false" form-type="SELECT"
                 select-data-type="FILE">
-            <label>I1: Images to attach to user message</label>
-            <label locale="ja">I1: ユーザメッセージに添付する画像</label>
+            <label>I1: Images / other files to attach to user message</label>
+            <label locale="ja">I1: ユーザメッセージに添付する画像／その他ファイル</label>
         </config>
         <config name="conf_Images1Detail" required="false" form-type="SELECT_ITEM">
             <label>I1-D: Fidelity of image understanding (auto if not selected)</label>
@@ -127,11 +123,7 @@
 
     <script><![CDATA[
 
-const MAX_TOKENS_DEFAULT = 2048;
-const MAX_IMAGE_SIZE = 20971520; // ChatGPT の制限。1 ファイルにつき 20 MB まで
-const AVAILABLE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-
-function main() {
+const main = () => {
     ////// == 工程コンフィグ・ワークフローデータの参照 / Config & Data Retrieving ==
     const auth = configs.getObject('conf_Auth');   /// REQUIRED
     const model = configs.get('conf_Model');
@@ -139,26 +131,41 @@ function main() {
     const reasoningEffort = retrieveSelectItem('conf_ReasoningEffort');
     const verbosity = retrieveSelectItem('conf_Verbosity');
     const temperature = retrieveTemperature();
-    const stopSequences = retrieveStopSequences();
 
     // https://platform.openai.com/docs/guides/safety-best-practices
     // Sending end-user IDs in your requests can be a useful tool to help OpenAI monitor and detect abuse.
     const requestUser = `m${processInstance.getProcessModelInfoId().toString()}`;
 
     const gptRole = configs.get('conf_GPT_Role');    // NotRequired
-    const message1 = configs.get('conf_Message1');    /// REQUIRED
-    if (message1 === '') {
-        throw new Error('User Message is empty.');
-    }
-    const imageUrls1 = retrieveImageUrls('conf_Images1');
-    const imageDetail1 = retrieveSelectItem('conf_Images1Detail');
+    const userMessageContent = retrieveUserMessage(); // 添付ファイルの取得も含む
 
     ////// == 演算 / Calculating ==
-    const answer1 = createChat(auth, model, maxTokens, reasoningEffort, verbosity, temperature, stopSequences, requestUser, gptRole, message1, imageUrls1, imageDetail1);
+    const answer1 = createChat(auth, model, maxTokens, reasoningEffort, verbosity, temperature, requestUser, gptRole, userMessageContent);
+    if (answer1 === false) { // 回答を生成中。proceed() で結果を取得する
+        return false;
+    }
 
     ////// == ワークフローデータへの代入 / Data Updating ==
     saveData('conf_Answer1', answer1 ?? '');
-}
+};
+
+/**
+ * 回答の生成が完了するまで、定期的に呼び出される
+ * 保存しておいたレスポンス ID で、モデルレスポンスを取得する
+ */
+const proceed = () => {
+    const auth = configs.getObject('conf_Auth');
+    const responseId = engine.restoreTemporaryData();
+    if (responseId === null || responseId === '') {
+        throw new Error('Response ID has not been saved.');
+    }
+
+    const answer1 = retrieveResponse(auth, responseId);
+    if (answer1 === false) { // まだ生成中
+        return false;
+    }
+    saveData('conf_Answer1', answer1 ?? '');
+};
 
 /**
  * SELECT_ITEM の設定値を取得する
@@ -173,6 +180,8 @@ const retrieveSelectItem = (configName) => {
     }
     return value;
 };
+
+const MAX_TOKENS_DEFAULT = 2048;
 
 /**
  * config から、max_completion_tokens として設定する最大トークン数を読み出す
@@ -209,51 +218,103 @@ const retrieveTemperature = () => {
     return parseFloat(temperature);
 };
 
-const MAX_STOP_SEQUENCE_NUM = 4;
+/**
+ * config からユーザメッセージ（添付ファイルを含む）を読み出す
+ * ユーザメッセージが空の場合、添付ファイルが不正な場合はエラー
+ * @returns {Array<Object>} content にセットするオブジェクトの配列
+ */
+const retrieveUserMessage = () => {
+    const message = configs.get('conf_Message1');    /// REQUIRED
+    if (message === '') {
+        throw new Error('User Message is empty.');
+    }
+    const imageDetail = retrieveSelectItem('conf_Images1Detail');
+
+    const {imageFiles, docFiles} = retrieveFiles(); // Content-Type による振り分け
+    validateFiles(imageFiles, 'image', MAX_IMAGE_SIZE);
+    validateFiles(docFiles, 'file', MAX_FILE_SIZE);
+
+    const inlineImages = imageFiles.map(file => ({
+        type: 'input_image',
+        image_url: fileToDataUrl(file),
+        detail: imageDetail
+    }));
+
+    const inlineFiles = docFiles.map(file => ({
+        type: 'input_file',
+        filename: file.getName(),
+        file_data: fileToDataUrl(file)
+    }));
+
+    return [
+        {
+            type: 'input_text',
+            text: message
+        },
+        ...inlineImages,
+        ...inlineFiles
+    ];
+};
+
+const MAX_IMAGE_SIZE = 20971520; // 1 ファイルにつき 20 MB まで。ChatGPT の元の制限。今は緩和されているが、メモリの都合もあり制限を維持。
+const MAX_FILE_SIZE = 20971520; // 画像以外のファイル。暫定で画像と同じ 20 MB まで。メモリの都合もあり制限を設ける。
+const AVAILABLE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 
 /**
- * config から停止シーケンスを読み出す
- * @returns {Array<String>}
+ * config から添付ファイルを読み出し、画像と、画像以外のファイルに振り分ける
+ * AVAILABLE_IMAGE_TYPES に含まれる Content-Type は画像、それ以外は画像以外のファイル（input_file）とみなす
+ * @returns {{imageFiles: Array<Qfile>, docFiles: Array<Qfile>}} ファイルオブジェクトの配列
  */
-const retrieveStopSequences = () => {
-    const stopSequencesStr = configs.get('conf_StopSequences');
-    if (stopSequencesStr === '') {
-        return [];
+const retrieveFiles = () => {
+    const imageFiles = [];
+    const docFiles = [];
+
+    const filesDef = configs.getObject('conf_Images1');
+    if (filesDef === null) {
+        return {imageFiles, docFiles};
     }
-    const stopSequences = stopSequencesStr.split('\n')
-        .filter(s => s !== '');
-    if (stopSequences.length > MAX_STOP_SEQUENCE_NUM) {
-        throw new Error(`Too many stop sequences. The maximum number is ${MAX_STOP_SEQUENCE_NUM}.`);
+    const files = engine.findData(filesDef);
+    if (files === null) {
+        return {imageFiles, docFiles};
     }
-    return stopSequences;
+
+    files.forEach(file => {
+        const contentType = file.getContentType().split(';')[0];
+        if (AVAILABLE_IMAGE_TYPES.includes(contentType)) {
+            imageFiles.push(file);
+        } else {
+            // 画像以外は input_file とみなす
+            // https://developers.openai.com/api/docs/guides/file-inputs
+            docFiles.push(file);
+        }
+    });
+
+    return {imageFiles, docFiles};
 };
 
 /**
- * config から添付画像を読み出し、image_url パラメータに設定する文字列の配列として返す
- * @param configName
- * @returns {Array<String>} imageUrls
+ * 振り分けられたファイルの配列をチェックする
+ * ファイルサイズが大きすぎる場合はエラー
+ * @param {Array<Qfile>} files
+ * @param {String} errorLabel
+ * @param {Number} maxSize
  */
-const retrieveImageUrls = (configName) => {
-    const imagesDef = configs.getObject(configName);
-    if (imagesDef === null) {
-        return [];
-    }
-    const images = engine.findData(imagesDef);
-    if (images === null) {
-        return [];
-    }
-    const imageUrls = [];
-    images.forEach(image => {
-        if (image.getLength() > MAX_IMAGE_SIZE) {
-            throw new Error(`Attached image "${image.getName()}" is too large. Each file must be less than ${MAX_IMAGE_SIZE} bytes.`);
+const validateFiles = (files, errorLabel, maxSize) => {
+    files.forEach(file => {
+        if (file.getLength() > maxSize) {
+            throw new Error(`Attached ${errorLabel} "${file.getName()}" is too large. Each file must be less than ${maxSize} bytes.`);
         }
-        const contentType = image.getContentType();
-        if (!AVAILABLE_IMAGE_TYPES.includes(contentType)) {
-            throw new Error(`Content-Type of "${image.getName()}" is not supported. Supported types are: ${AVAILABLE_IMAGE_TYPES.join(', ')}.`);
-        }
-        imageUrls.push(`data:${contentType};base64,${base64.encodeToString(fileRepository.readFile(image))}`);
     });
-    return imageUrls;
+};
+
+/**
+ * ファイルを data URL に変換する
+ * @param {Qfile} file
+ * @returns {String} data:{Content-Type};base64,{Base64 エンコードしたファイルデータ}
+ */
+const fileToDataUrl = (file) => {
+    const contentType = file.getContentType().split(';')[0];
+    return `data:${contentType};base64,${base64.encodeToString(fileRepository.readFile(file))}`;
 };
 
 /**
@@ -264,77 +325,157 @@ const retrieveImageUrls = (configName) => {
  * @param reasoningEffort
  * @param verbosity
  * @param temperature
- * @param stopSequences
  * @param requestUser
  * @param gptRole
- * @param message1
- * @param imageUrls1
- * @param imageDetail1
- * @returns {String} answer1
+ * @param {Array<Object>} userMessageContent ユーザメッセージの content（テキスト、画像、ファイル）
+ * @returns {String|false} answer1 生成中の場合は false
  */
-const createChat = (auth, model, maxTokens, reasoningEffort, verbosity, temperature, stopSequences, requestUser, gptRole, message1, imageUrls1, imageDetail1) => {
-    //// OpenAI API > Documentation > API REFERENCE > CHAT
-    //// https://platform.openai.com/docs/api-reference/chat
+const createChat = (auth, model, maxTokens, reasoningEffort, verbosity, temperature, requestUser, gptRole, userMessageContent) => {
+    //// OpenAI API > Documentation > API REFERENCE > RESPONSES
+    //// https://platform.openai.com/docs/api-reference/responses
 
     /// prepare json
     const requestJson = {
         safety_identifier: requestUser,
         model,
-        n: 1,
-        max_completion_tokens: maxTokens,
-        reasoning_effort: reasoningEffort,
-        verbosity,
+        max_output_tokens: maxTokens,
+        background: true, // バックグラウンドモードで実行。完了していなければ proceed() で結果を取得する
         temperature,
-        messages: []
+        input: []
     };
+    if (reasoningEffort !== undefined) {
+        requestJson.reasoning = {
+            effort: reasoningEffort
+        };
+    }
+    if (verbosity !== undefined) {
+        requestJson.text = {
+            verbosity
+        };
+    }
     if (gptRole !== '') {
-        requestJson.messages.push({
+        requestJson.input.push({
             role: 'system',
-            content: gptRole
+            content: [{
+                type: 'input_text',
+                text: gptRole
+            }]
         });
     }
-    if (stopSequences.length > 0) { // モデルによっては、空配列をセットするとエラーになる
-        requestJson.stop = stopSequences;
-    }
-    const message1Content = [];
-    message1Content.push({
-        type: 'text',
-        text: message1
-    });
-    imageUrls1.forEach(imageUrl => {
-        const imageObj = {
-            type: 'image_url',
-            image_url: {
-                url: imageUrl
-            }
-        };
-        imageObj.image_url.detail = imageDetail1;
-        message1Content.push(imageObj);
-    });
-    requestJson.messages.push({
+    requestJson.input.push({
         role: 'user',
-        content: message1Content
+        content: userMessageContent
     });
 
     const response = httpClient.begin().authSetting(auth)
         .body(JSON.stringify(requestJson), 'application/json')
-        .post('https://api.openai.com/v1/chat/completions');
+        .post('https://api.openai.com/v1/responses');
 
     const responseCode = response.getStatusCode();
     const responseBody = response.getResponseAsString();
     if (responseCode !== 200) {
         engine.log(responseBody);
-        throw new Error(`Failed to request. status: ${responseCode}`);
+        throw new Error(`Failed to create a response. status: ${responseCode}`);
     }
-    const {choices, usage} = JSON.parse(responseBody);
-    const finishReason = choices[0].finish_reason;
-    const answer1 = choices[0].message.content;
-    engine.log(`Finish Reason: ${finishReason}`);
-    engine.log(`Prompt Tokens: ${usage.prompt_tokens}`);
-    engine.log(`Completion Tokens: ${usage.completion_tokens}`);
-    engine.log(`Completion Tokens Details: ${JSON.stringify(usage.completion_tokens_details)}`);
+    return handleModelResponse(JSON.parse(responseBody), responseBody);
+};
+
+/**
+ * モデルレスポンスを取得する (Retrieve a model response)
+ * https://platform.openai.com/docs/api-reference/responses/get
+ * @param auth
+ * @param responseId
+ * @returns {String|false} answer1 生成中の場合は false
+ */
+const retrieveResponse = (auth, responseId) => {
+    const response = httpClient.begin().authSetting(auth)
+        .get(`https://api.openai.com/v1/responses/${encodeURIComponent(responseId)}`);
+
+    const responseCode = response.getStatusCode();
+    const responseBody = response.getResponseAsString();
+    if (responseCode !== 200) {
+        engine.log(responseBody);
+        throw new Error(`Failed to retrieve the response. status: ${responseCode}`);
+    }
+    return handleModelResponse(JSON.parse(responseBody), responseBody);
+};
+
+/**
+ * モデルレスポンスを処理し、回答を取り出す
+ * status が queued または in_progress の場合は、レスポンス ID を一時データに保存し、false を返す
+ * @param {Object} responseObj
+ * @param {String} responseBody
+ * @returns {String|false} answer1 生成中の場合は false
+ */
+const handleModelResponse = (responseObj, responseBody) => {
+    const {id, status, usage, output} = responseObj;
+    if (status === 'queued' || status === 'in_progress') {
+        engine.log(`The response is not completed yet. status: ${status}, id: ${id}`);
+        engine.saveTemporaryData(id);
+        return false;
+    }
+    if (usage !== undefined && usage !== null) {
+        engine.log(`Prompt Tokens: ${usage.input_tokens}`);
+        engine.log(`Completion Tokens: ${usage.output_tokens}`);
+        engine.log(`Completion Tokens Details: ${JSON.stringify(usage.output_tokens_details)}`);
+    }
+    if (status !== 'completed') {
+        let errorMsg = `The request has not been completed. status: ${status}`;
+        if (responseObj.incomplete_details !== undefined && responseObj.incomplete_details !== null) {
+            errorMsg += `, reason: ${responseObj.incomplete_details.reason}`;
+        }
+        if (responseObj.error !== undefined && responseObj.error !== null) {
+            errorMsg += `, error: ${responseObj.error.message}`;
+        }
+        throw new Error(errorMsg);
+    }
+    if (output === undefined || output.length === 0) {
+        engine.log(responseBody);
+        throw new Error('The response has no output.');
+    }
+    const outputMessages = [];
+    output.forEach(({type, content, summary}) => {
+        switch (type) {
+            case 'message':
+                if (content === undefined || content.length === 0) {
+                    break;
+                }
+                content.forEach(c => {
+                    if (c.type === 'output_text' && c.text !== undefined) {
+                        outputMessages.push(c.text);
+                        return;
+                    }
+                    // 'output_text' 以外の場合は、エラーにする。想定されるのは 'output_refusal'
+                    if (c.refusal !== undefined) {
+                        engine.log(`Refusal Message: ${c.refusal}`);
+                    }
+                    throw new Error(`Output message content has no text. type: ${c.type}`);
+                });
+                break;
+            case 'reasoning':
+                if (content !== undefined && content.length > 0) {
+                    content.forEach(c => {
+                        if (c.text !== undefined) {
+                            engine.log(`Reasoning Text: ${c.text}`);
+                        }
+                    });
+                }
+                if (summary !== undefined && summary.length > 0) {
+                    summary.forEach(s => {
+                        if (s.text !== undefined) {
+                            engine.log(`Reasoning Summary: ${s.text}`);
+                        }
+                    });
+                }
+                break;
+            default: // 通常、ありえない
+                engine.log(`Unexpected output type: ${type}`);
+                engine.log(JSON.stringify(output));
+        }
+    });
+    const answer1 = outputMessages.join('');
     if (answer1 === undefined || answer1 === null || answer1 === '') {
-        throw new Error(`No response content generated. Finish Reason: ${finishReason}`);
+        throw new Error('No response content generated.');
     }
     return answer1;
 };
@@ -394,12 +535,11 @@ const saveData = (configName, data) => {
  * @param {String} reasoningEffort
  * @param {String} verbosity
  * @param {String} temperature
- * @param {String} stopSequences
  * @param {String} gptRole
  * @param {String} message
  * @returns {DataDefinitionView} answerDef
  */
-const prepareConfigs = (authKey, model, maxTokens, reasoningEffort, verbosity, temperature, stopSequences, gptRole, message) => {
+const prepareConfigs = (authKey, model, maxTokens, reasoningEffort, verbosity, temperature, gptRole, message) => {
     const authSetting = httpClient.createAuthSettingToken('ChatGPT', authKey);
     configs.putObject('conf_Auth', authSetting);
 
@@ -408,7 +548,6 @@ const prepareConfigs = (authKey, model, maxTokens, reasoningEffort, verbosity, t
     configs.put('conf_ReasoningEffort', reasoningEffort);
     configs.put('conf_Verbosity', verbosity);
     configs.put('conf_Temperature', temperature);
-    configs.put('conf_StopSequences', stopSequences);
     configs.put('conf_GPT_Role', gptRole);
     configs.put('conf_Message1', message);
 
@@ -439,7 +578,7 @@ const assertError = (errorMsg) => {
  * メッセージが空
  */
 test('Message is empty', () => {
-    prepareConfigs('key', 'gpt-6-luna', '', '', '', '', '', '', '');
+    prepareConfigs('key', 'gpt-6-luna', '', '', '', '', '', '');
     assertError('User Message is empty.');
 });
 
@@ -447,7 +586,7 @@ test('Message is empty', () => {
  * トークン数の最大値が正の整数でない - 数字でない文字を含む場合
  */
 test('Maximum number of tokens must be a positive integer - includes a non-numeric character', () => {
-    prepareConfigs('key', 'gpt-6-luna', '1.1', '', '', '', '', '', 'こんにちは');
+    prepareConfigs('key', 'gpt-6-luna', '1.1', '', '', '', '', 'こんにちは');
     assertError('Maximum number of tokens must be a positive integer.');
 });
 
@@ -455,7 +594,7 @@ test('Maximum number of tokens must be a positive integer - includes a non-numer
  * トークン数の最大値が正の整数でない - ゼロ
  */
 test('Maximum number of tokens must be a positive integer - 0', () => {
-    prepareConfigs('key', 'gpt-6-luna', '0', '', '', '', '', '', 'こんにちは');
+    prepareConfigs('key', 'gpt-6-luna', '0', '', '', '', '', 'こんにちは');
     assertError('Maximum number of tokens must be a positive integer.');
 });
 
@@ -463,7 +602,7 @@ test('Maximum number of tokens must be a positive integer - 0', () => {
  * 温度が不正 - 数字、小数点でない文字を含む
  */
 test('Invalid temperature - includes a non-numeric character', () => {
-    prepareConfigs('key', 'gpt-6-luna', '', '', '', '-1', '', '', 'こんにちは');
+    prepareConfigs('key', 'gpt-6-luna', '', '', '', '-1', '', 'こんにちは');
     assertError('Temperature must be a number from 0 to 2.');
 });
 
@@ -471,20 +610,8 @@ test('Invalid temperature - includes a non-numeric character', () => {
  * 温度が不正 - 2 を超える
  */
 test('Invalid temperature - bigger than 2', () => {
-    prepareConfigs('key', 'gpt-6-luna', '', '', '', '2.1', '', '', 'こんにちは');
+    prepareConfigs('key', 'gpt-6-luna', '', '', '', '2.1', '', 'こんにちは');
     assertError('Temperature must be a number from 0 to 2.');
-});
-
-/**
- * 停止シークエンスの数が多すぎる
- */
-test('Too many stop sequences', () => {
-    let stopSequences = '\n';
-    for (let i = 0; i < MAX_STOP_SEQUENCE_NUM + 1; i++) {
-        stopSequences += `stop${i}\n`;
-    }
-    prepareConfigs('key', 'gpt-6-luna', '', '', '', '', stopSequences, '', 'こんにちは');
-    assertError(`Too many stop sequences. The maximum number is ${MAX_STOP_SEQUENCE_NUM}.`);
 });
 
 /**
@@ -515,7 +642,7 @@ const createQfile = (name, contentType, size) => {
  * 添付画像のサイズが大きすぎる
  */
 test('Image file is too large', () => {
-    prepareConfigs('key', 'gpt-6-luna', '150', '', '', '', '', '', 'こんにちは');
+    prepareConfigs('key', 'gpt-6-luna', '150', '', '', '', '', 'こんにちは');
 
     // 添付画像を指定
     const image1 = createQfile('画像1.png', 'image/png', 100);
@@ -528,20 +655,19 @@ test('Image file is too large', () => {
 });
 
 /**
- * 添付画像の Content-Type がサポート外
+ * 添付ファイル（画像以外）のサイズが大きすぎる
  */
-test('Content-Type of image file is not supported', () => {
-    prepareConfigs('key', 'gpt-6-luna', '150', '', '', '', '', '', 'こんにちは');
+test('Attached file is too large', () => {
+    prepareConfigs('key', 'gpt-6-luna', '150', '', '', '', '', 'こんにちは');
 
-    // 添付画像を指定
-    const image1 = createQfile('画像1.png', 'image/png', 100);
-    const image2 = createQfile('画像2.jpg', 'image/jpeg', 100);
-    const image3 = createQfile('画像3.bmp', 'image/bmp', 100); // サポート外
-    const imagesDef = engine.createDataDefinition('添付画像', 2, 'q_images', 'FILE');
-    engine.setData(imagesDef, [image1, image2, image3]);
-    configs.putObject('conf_Images1', imagesDef);
+    // 添付ファイルを指定
+    const file1 = createQfile('文書1.pdf', 'application/pdf', 100);
+    const file2 = createQfile('文書2.pdf', 'application/pdf', MAX_FILE_SIZE + 1);
+    const filesDef = engine.createDataDefinition('添付ファイル', 2, 'q_files', 'FILE');
+    engine.setData(filesDef, [file1, file2]);
+    configs.putObject('conf_Images1', filesDef);
 
-    assertError(`Content-Type of "画像3.bmp" is not supported. Supported types are: ${AVAILABLE_IMAGE_TYPES.join(', ')}.`);
+    assertError(`Attached file "文書2.pdf" is too large. Each file must be less than ${MAX_FILE_SIZE} bytes.`);
 });
 
 /**
@@ -558,11 +684,11 @@ test('Content-Type of image file is not supported', () => {
  * @param {String} reasoningEffort
  * @param {String} verbosity
  * @param {Number} temperature
- * @param {Array<String>} stopSequences
  * @param {String} gptRole
  * @param {String} message
  * @param {Array<String>} imageContentTypes
  * @param {String} imageDetail
+ * @param {Array<{fileName: String, contentType: String}>} fileInfos 画像以外の添付ファイル（input_file）
  */
 const assertRequest = ({
                            url,
@@ -570,91 +696,127 @@ const assertRequest = ({
                            contentType,
                            headers,
                            body
-                       }, authKey, model, maxTokens, reasoningEffort, verbosity, temperature, stopSequences, gptRole, message, imageContentTypes, imageDetail = undefined) => {
-    expect(url).toEqual('https://api.openai.com/v1/chat/completions');
+                       }, authKey, model, maxTokens, reasoningEffort, verbosity, temperature, gptRole, message, imageContentTypes, imageDetail = undefined, fileInfos = []) => {
+    expect(url).toEqual('https://api.openai.com/v1/responses');
     expect(method).toEqual('POST');
     expect(contentType).toEqual('application/json');
     expect(headers['Authorization']).toEqual(`Bearer ${authKey}`);
     const bodyObj = JSON.parse(body);
     expect(bodyObj.safety_identifier).toEqual(`m${processInstance.getProcessModelInfoId().toString()}`);
     expect(bodyObj.model).toEqual(model);
-    expect(bodyObj.n).toEqual(1);
-    expect(bodyObj.max_completion_tokens).toEqual(maxTokens);
-    expect(bodyObj.reasoning_effort).toEqual(reasoningEffort);
-    expect(bodyObj.verbosity).toEqual(verbosity);
-    expect(bodyObj.temperature).toEqual(temperature);
-    if (gptRole === '') {
-        expect(bodyObj.messages.length).toEqual(1);
+    expect(bodyObj.max_output_tokens).toEqual(maxTokens);
+    expect(bodyObj.background).toEqual(true);
+    if (reasoningEffort === undefined) {
+        expect(bodyObj.reasoning).toEqual(undefined);
     } else {
-        expect(bodyObj.messages.length).toEqual(2);
-        expect(bodyObj.messages[0]).toEqual({
-            role: 'system',
-            content: gptRole
+        expect(bodyObj.reasoning).toEqual({
+            effort: reasoningEffort
         });
     }
-    expect(bodyObj.stop).toEqual(stopSequences);
-    const userMessage = bodyObj.messages[bodyObj.messages.length - 1];
+    if (verbosity === undefined) {
+        expect(bodyObj.text).toEqual(undefined);
+    } else {
+        expect(bodyObj.text).toEqual({
+            verbosity
+        });
+    }
+    expect(bodyObj.temperature).toEqual(temperature);
+    if (gptRole === '') {
+        expect(bodyObj.input.length).toEqual(1);
+    } else {
+        expect(bodyObj.input.length).toEqual(2);
+        expect(bodyObj.input[0]).toEqual({
+            role: 'system',
+            content: [{
+                type: 'input_text',
+                text: gptRole
+            }]
+        });
+    }
+    expect(bodyObj.stop).toEqual(undefined);
+    const userMessage = bodyObj.input[bodyObj.input.length - 1];
     expect(userMessage.role).toEqual('user');
     expect(userMessage.content[0]).toEqual({
-        type: 'text',
+        type: 'input_text',
         text: message
     });
+    // content の並びは、text、画像、画像以外のファイル の順
+    expect(userMessage.content.length).toEqual(1 + imageContentTypes.length + fileInfos.length);
     imageContentTypes.forEach((contentType, index) => {
         assertAttachment(userMessage, index, contentType, imageDetail);
+    });
+    fileInfos.forEach(({fileName, contentType}, index) => {
+        assertFileAttachment(userMessage, imageContentTypes.length + index, fileName, contentType);
     });
 };
 
 /**
- * API リクエストの body 内のユーザメッセージオブジェクトに添付ファイルが含まれることをテスト
+ * API リクエストの body 内のユーザメッセージオブジェクトに添付画像が含まれることをテスト
  * @param userMessage
- * @param index
- * @param fileName
+ * @param index 画像の何番目か（0 始まり）
  * @param contentType
  * @param imageDetail
  */
 const assertAttachment = (userMessage, index, contentType, imageDetail) => {
     const imageObj = userMessage.content[index + 1]; // 0 番目は text なので、1 加算
-    expect(imageObj.type).toEqual('image_url');
-    const url = imageObj.image_url.url;
-    expect(url.split(',')[0]).toEqual(`data:${contentType};base64`);
+    expect(imageObj.type).toEqual('input_image');
+    expect(imageObj.image_url.split(',')[0]).toEqual(`data:${contentType};base64`);
     // ファイルのバイナリデータが base64 エンコードされた部分の確認は省略
-    expect(imageObj.image_url.detail).toEqual(imageDetail);
+    expect(imageObj.detail).toEqual(imageDetail);
+};
+
+/**
+ * API リクエストの body 内のユーザメッセージオブジェクトに、画像以外の添付ファイル（input_file）が含まれることをテスト
+ * @param userMessage
+ * @param index 画像を含めた、content 内の添付の何番目か（0 始まり）
+ * @param fileName
+ * @param contentType パラメータ（;filename=... など）を除いた Content-Type
+ */
+const assertFileAttachment = (userMessage, index, fileName, contentType) => {
+    const fileObj = userMessage.content[index + 1]; // 0 番目は text なので、1 加算
+    expect(fileObj.type).toEqual('input_file');
+    expect(fileObj.filename).toEqual(fileName);
+    const [prefix, base64Data] = fileObj.file_data.split(',');
+    expect(prefix).toEqual(`data:${contentType};base64`);
+    expect(base64Data.length > 0).toEqual(true);
+    expect(fileObj.detail).toEqual(undefined); // detail は画像のみ
 };
 
 /**
  * API リクエストでエラー
  */
 test('Fail to request', () => {
-    prepareConfigs('key2', 'gpt-6-luna', '', '', '', '', '', '', 'こんにちは');
+    prepareConfigs('key2', 'gpt-6-luna', '', '', '', '', '', 'こんにちは');
 
     httpClient.setRequestHandler((request) => {
-        assertRequest(request, 'key2', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, undefined, '', 'こんにちは', []);
+        assertRequest(request, 'key2', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, '', 'こんにちは', []);
         return httpClient.createHttpResponse(400, 'application/json', '{}');
     });
-    assertError('Failed to request. status: 400');
+    assertError('Failed to create a response. status: 400');
 });
 
 /**
- * API リクエストが 200 レスポンスを返すが、トークン切れで回答が空の場合
+ * API リクエストが 200 レスポンスを返すが、トークン切れで回答が完了していない場合
+ * Responses API では、status が incomplete、incomplete_details.reason が max_output_tokens になる
  */
-test('No response content generated', () => {
-    prepareConfigs('key2', 'gpt-6-luna', '100', '', '', '', '', '', 'こんにちは');
+test('Response is incomplete - max_output_tokens', () => {
+    prepareConfigs('key2', 'gpt-6-luna', '100', '', '', '', '', 'こんにちは');
     const responseObj = {
-        "id": "chatcmpl-123",
-        "object": "chat.completion",
+        "id": "resp-123",
+        "object": "response",
         "created": 1677652288,
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": "",
-            },
-            "finish_reason": "length"
+        "status": "incomplete",
+        "incomplete_details": {
+            "reason": "max_output_tokens"
+        },
+        "output": [{
+            "type": "reasoning",
+            "summary": []
         }],
         "usage": {
-            "prompt_tokens": 25,
-            "completion_tokens": 100,
-            "completion_tokens_details": {
+            "input_tokens": 25,
+            "output_tokens": 100,
+            "output_tokens_details": {
                 "reasoning_tokens": 100
             },
             "total_tokens": 125
@@ -662,10 +824,10 @@ test('No response content generated', () => {
     };
 
     httpClient.setRequestHandler((request) => {
-        assertRequest(request, 'key2', 'gpt-6-luna', 100, undefined, undefined, 1, undefined, '', 'こんにちは', []);
+        assertRequest(request, 'key2', 'gpt-6-luna', 100, undefined, undefined, 1, '', 'こんにちは', []);
         return httpClient.createHttpResponse(200, 'application/json', JSON.stringify(responseObj));
     });
-    assertError('No response content generated. Finish Reason: length');
+    assertError('The request has not been completed. status: incomplete, reason: max_output_tokens');
 });
 
 /**
@@ -675,21 +837,23 @@ test('No response content generated', () => {
  */
 const createResponse = (answerText) => {
     const responseObj = {
-            "id": "chatcmpl-123",
-            "object": "chat.completion",
+            "id": "resp-123",
+            "object": "response",
             "created": 1677652288,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": answerText,
-                },
-                "finish_reason": "stop"
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": answerText
+                }]
             }],
+            "output_text": answerText,
             "usage": {
-                "prompt_tokens": 9,
-                "completion_tokens": 12,
-                "completion_tokens_details": {
+                "input_tokens": 9,
+                "output_tokens": 12,
+                "output_tokens_details": {
                     "reasoning_tokens": 5
                 },
                 "total_tokens": 26
@@ -700,14 +864,28 @@ const createResponse = (answerText) => {
 };
 
 /**
+ * API リクエストが 200 レスポンスを返し、status は completed だが、回答のテキストが空の場合
+ */
+test('No response content generated', () => {
+    prepareConfigs('key2', 'gpt-6-luna', '', '', '', '', '', 'こんにちは');
+    const responseObj = JSON.parse(createResponse(''));
+
+    httpClient.setRequestHandler((request) => {
+        assertRequest(request, 'key2', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, '', 'こんにちは', []);
+        return httpClient.createHttpResponse(200, 'application/json', JSON.stringify(responseObj));
+    });
+    assertError('No response content generated.');
+});
+
+/**
  * 成功
  */
 test('Success to request', () => {
-    const answerDef = prepareConfigs('key3', 'gpt-6.1-terra', '', '', '', '', '', 'Robot', 'Hello World');
+    const answerDef = prepareConfigs('key3', 'gpt-6.1-terra', '', '', '', '', 'Robot', 'Hello World');
     // 添付画像指定なし
 
     httpClient.setRequestHandler(request => {
-        assertRequest(request, 'key3', 'gpt-6.1-terra', MAX_TOKENS_DEFAULT, undefined, undefined, 1, undefined, 'Robot', 'Hello World', []);
+        assertRequest(request, 'key3', 'gpt-6.1-terra', MAX_TOKENS_DEFAULT, undefined, undefined, 1, 'Robot', 'Hello World', []);
         return httpClient.createHttpResponse(200, 'application/json', createResponse("\n\nHello there, how may I assist you today?"));
     });
     main();
@@ -717,15 +895,69 @@ test('Success to request', () => {
 });
 
 /**
+ * 成功 - バックグラウンド実行。queued, in_progress を経て proceed() で完了
+ */
+test('Success to request - background, proceed()', () => {
+    const answerDef = prepareConfigs('key6', 'gpt-6-luna', '', '', '', '', '', 'Hi!');
+
+    httpClient.setRequestHandler(request => {
+        assertRequest(request, 'key6', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, '', 'Hi!', []);
+        return httpClient.createHttpResponse(200, 'application/json', JSON.stringify({id: 'resp-bg-1', object: 'response', status: 'queued'}));
+    });
+    expect(main()).toEqual(false);
+    expect(engine.restoreTemporaryData()).toEqual('resp-bg-1');
+    expect(engine.findData(answerDef)).toEqual('事前文字列');
+
+    const assertRetrieveRequest = ({url, method, headers}) => {
+        expect(url).toEqual('https://api.openai.com/v1/responses/resp-bg-1');
+        expect(method).toEqual('GET');
+        expect(headers['Authorization']).toEqual('Bearer key6');
+    };
+
+    // まだ生成中
+    httpClient.setRequestHandler(request => {
+        assertRetrieveRequest(request);
+        return httpClient.createHttpResponse(200, 'application/json', JSON.stringify({id: 'resp-bg-1', object: 'response', status: 'in_progress'}));
+    });
+    expect(proceed()).toEqual(false);
+    expect(engine.restoreTemporaryData()).toEqual('resp-bg-1');
+    expect(engine.findData(answerDef)).toEqual('事前文字列');
+
+    // 完了
+    httpClient.setRequestHandler(request => {
+        assertRetrieveRequest(request);
+        const responseObj = JSON.parse(createResponse('Hi! How can I help you?'));
+        responseObj.id = 'resp-bg-1';
+        responseObj.status = 'completed';
+        return httpClient.createHttpResponse(200, 'application/json', JSON.stringify(responseObj));
+    });
+    expect(proceed()).toEqual(undefined);
+    expect(engine.findData(answerDef)).toEqual('Hi! How can I help you?');
+});
+
+/**
+ * proceed() - レスポンス ID が保存されていない
+ */
+test('proceed() - Response ID has not been saved', () => {
+    prepareConfigs('key6', 'gpt-6-luna', '', '', '', '', '', 'Hi!');
+    try {
+        proceed();
+        fail('No error was thrown.');
+    } catch (e) {
+        expect(e.message).toEqual('Response ID has not been saved.');
+    }
+});
+
+/**
  * 成功 - 最大トークン数を指定
  * reasoning_effort は指定なし
  * verbosity を指定
  */
 test('Success to request - with max_tokens', () => {
-    const answerDef = prepareConfigs('key5', 'gpt-6.1-sol', '100', '', 'high', '', '', 'Assistant', 'Hi! How\'s the weather in Kyoto today?');
+    const answerDef = prepareConfigs('key5', 'gpt-6.2-sol', '100', '', 'high', '', 'Assistant', 'Hi! How\'s the weather in Kyoto today?');
 
     httpClient.setRequestHandler(request => {
-        assertRequest(request, 'key5', 'gpt-6.1-sol', 100, undefined, 'high', 1, undefined, 'Assistant', 'Hi! How\'s the weather in Kyoto today?', []);
+        assertRequest(request, 'key5', 'gpt-6.2-sol', 100, undefined, 'high', 1, 'Assistant', 'Hi! How\'s the weather in Kyoto today?', []);
         return httpClient.createHttpResponse(200, 'application/json', createResponse("Hi! It's sunny today."));
     });
     main();
@@ -739,7 +971,7 @@ test('Success to request - with max_tokens', () => {
  * 回答を保存するデータ項目に、文字型 Markdown を指定
  */
 test('Success to request - with temperature', () => {
-    prepareConfigs('key5', 'gpt-6-astra', '', '', '', '1', '', 'Assistant', 'Hi! How\'s the weather in Kyoto today?');
+    prepareConfigs('key5', 'gpt-6.3-astra', '', '', '', '1', 'Assistant', 'Hi! How\'s the weather in Kyoto today?');
 
     // 回答を保存するデータ項目に、文字型 Markdown を指定
     const answerDef = engine.createDataDefinition('回答', 1, 'q_answer', 'STRING_MARKDOWN');
@@ -747,7 +979,7 @@ test('Success to request - with temperature', () => {
     configs.putObject('conf_Answer1', answerDef);
 
     httpClient.setRequestHandler(request => {
-        assertRequest(request, 'key5', 'gpt-6-astra', MAX_TOKENS_DEFAULT, undefined, undefined,1, undefined, 'Assistant', 'Hi! How\'s the weather in Kyoto today?', []);
+        assertRequest(request, 'key5', 'gpt-6.3-astra', MAX_TOKENS_DEFAULT, undefined, undefined,1, 'Assistant', 'Hi! How\'s the weather in Kyoto today?', []);
         return httpClient.createHttpResponse(200, 'application/json', createResponse("Hi! It's sunny today."));
     });
     main();
@@ -760,12 +992,12 @@ test('Success to request - with temperature', () => {
  * 成功 - 画像を添付。detail 指定なし  reasoningEffort  verbosity を指定
  */
 test('Success to request - with attached images, no detail param', () => {
-    const answerDef = prepareConfigs('key5', 'gpt-6.1-sol', '', 'high', 'low', '', '', '', 'Describe the images attached.');
+    const answerDef = prepareConfigs('key5', 'gpt-6.2-sol', '', 'high', 'low', '', '', 'Describe the images attached.');
     configs.put('conf_Images1Detail', undefined);
 
     // 添付画像を指定
     const image1 = createQfile('画像1.png', 'image/png', 100);
-    const image2 = createQfile('画像2.jpg', 'image/jpeg', MAX_IMAGE_SIZE);
+    const image2 = createQfile('画像2.jpg', 'image/jpeg', 200);
     const image3 = createQfile('画像3.gif', 'image/gif', 100);
     const image4 = createQfile('画像4.webp', 'image/webp', 100);
     const imagesDef = engine.createDataDefinition('添付画像', 2, 'q_images', 'FILE');
@@ -774,7 +1006,7 @@ test('Success to request - with attached images, no detail param', () => {
 
     const imageContentTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
     httpClient.setRequestHandler(request => {
-        assertRequest(request, 'key5', 'gpt-6.1-sol', MAX_TOKENS_DEFAULT, 'high', 'low', 1, undefined, '', 'Describe the images attached.', imageContentTypes, undefined);
+        assertRequest(request, 'key5', 'gpt-6.2-sol', MAX_TOKENS_DEFAULT, 'high', 'low', 1, '', 'Describe the images attached.', imageContentTypes, undefined);
         return httpClient.createHttpResponse(200, 'application/json', createResponse("The first one is a blue circle and the second one is a red square."));
     });
     main();
@@ -787,19 +1019,19 @@ test('Success to request - with attached images, no detail param', () => {
  * 成功 - 画像を添付。detail を指定    reasoningEffort  verbosity を指定
  */
 test('Success to request - with attached images, detail param set', () => {
-    const answerDef = prepareConfigs('key5', 'gpt-6-luna', '', 'medium', 'medium', '', '', '', 'Describe the images attached.');
+    const answerDef = prepareConfigs('key5', 'gpt-6-luna', '', 'medium', 'medium', '', '', 'Describe the images attached.');
     configs.put('conf_Images1Detail', 'low');
 
     // 添付画像を指定
     const image1 = createQfile('画像1.png', 'image/png', 100);
-    const image2 = createQfile('画像2.jpg', 'image/jpeg', MAX_IMAGE_SIZE);
+    const image2 = createQfile('画像2.jpg', 'image/jpeg', 200);
     const imagesDef = engine.createDataDefinition('添付画像', 2, 'q_images', 'FILE');
     engine.setData(imagesDef, [image1, image2]);
     configs.putObject('conf_Images1', imagesDef);
 
     const imageContentTypes = ['image/png', 'image/jpeg'];
     httpClient.setRequestHandler(request => {
-        assertRequest(request, 'key5', 'gpt-6-luna', MAX_TOKENS_DEFAULT, 'medium', 'medium', 1, undefined, '', 'Describe the images attached.', imageContentTypes, 'low');
+        assertRequest(request, 'key5', 'gpt-6-luna', MAX_TOKENS_DEFAULT, 'medium', 'medium', 1, '', 'Describe the images attached.', imageContentTypes, 'low');
         return httpClient.createHttpResponse(200, 'application/json', createResponse("The first one is a blue circle and the second one is a red square."));
     });
     main();
@@ -812,25 +1044,61 @@ test('Success to request - with attached images, detail param set', () => {
  * 成功 - 画像を添付。detail を original に指定
  */
 test('Success to request - with attached images, detail original', () => {
-    const answerDef = prepareConfigs('key5', 'gpt-6-luna', '', 'high', 'medium', '', '', '', 'Describe the images attached.');
+    const answerDef = prepareConfigs('key5', 'gpt-6-luna', '', 'high', 'medium', '', '', 'Describe the images attached.');
     configs.put('conf_Images1Detail', 'original');
 
     // 添付画像を指定
     const image1 = createQfile('画像1.png', 'image/png', 100);
-    const image2 = createQfile('画像2.jpg', 'image/jpeg', MAX_IMAGE_SIZE);
+    const image2 = createQfile('画像2.jpg', 'image/jpeg', 200);
     const imagesDef = engine.createDataDefinition('添付画像', 2, 'q_images', 'FILE');
     engine.setData(imagesDef, [image1, image2]);
     configs.putObject('conf_Images1', imagesDef);
 
     const imageContentTypes = ['image/png', 'image/jpeg'];
     httpClient.setRequestHandler(request => {
-        assertRequest(request, 'key5', 'gpt-6-luna', MAX_TOKENS_DEFAULT, 'high', 'medium', 1, undefined, '', 'Describe the images attached.', imageContentTypes, 'original');
+        assertRequest(request, 'key5', 'gpt-6-luna', MAX_TOKENS_DEFAULT, 'high', 'medium', 1, '', 'Describe the images attached.', imageContentTypes, 'original');
         return httpClient.createHttpResponse(200, 'application/json', createResponse("The first one is a blue circle and the second one is a red square."));
     });
     main();
 
     // データ項目の値をチェック
     expect(engine.findData(answerDef)).toEqual("The first one is a blue circle and the second one is a red square.");
+});
+
+/**
+ * 成功 - 画像と、画像以外のファイル（input_file）を添付
+ * 画像以外のファイルは、Content-Type が image/bmp などの、画像でサポートされていないものも含む
+ * Content-Type にパラメータが付いていてもよい
+ * detail は画像のみに設定される
+ */
+test('Success to request - with attached images and files', () => {
+    const answerDef = prepareConfigs('key5', 'gpt-6-luna', '', '', '', '', '', 'Summarize the attachments.');
+    configs.put('conf_Images1Detail', 'low');
+
+    // 添付ファイルを指定。画像とそれ以外が混在
+    const doc1 = createQfile('レポート.pdf', 'application/pdf', 100);
+    const image1 = createQfile('画像1.png', 'image/png', 100);
+    const doc2 = createQfile('data.csv', 'text/csv;filename="data.csv"', 100);
+    const doc3 = createQfile('画像3.bmp', 'image/bmp', 100); // 画像としてはサポート外なので、画像以外のファイルとして扱う
+    const image2 = createQfile('画像2.jpg', 'image/jpeg', 200);
+    const filesDef = engine.createDataDefinition('添付ファイル', 2, 'q_files', 'FILE');
+    engine.setData(filesDef, [doc1, image1, doc2, doc3, image2]);
+    configs.putObject('conf_Images1', filesDef);
+
+    const imageContentTypes = ['image/png', 'image/jpeg'];
+    const fileInfos = [
+        {fileName: 'レポート.pdf', contentType: 'application/pdf'},
+        {fileName: 'data.csv', contentType: 'text/csv'},
+        {fileName: '画像3.bmp', contentType: 'image/bmp'}
+    ];
+    httpClient.setRequestHandler(request => {
+        assertRequest(request, 'key5', 'gpt-6-luna', MAX_TOKENS_DEFAULT, undefined, undefined, 1, '', 'Summarize the attachments.', imageContentTypes, 'low', fileInfos);
+        return httpClient.createHttpResponse(200, 'application/json', createResponse("Summary."));
+    });
+    main();
+
+    // データ項目の値をチェック
+    expect(engine.findData(answerDef)).toEqual("Summary.");
 });
 
     ]]></test>
